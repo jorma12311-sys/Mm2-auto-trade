@@ -85,6 +85,8 @@ local lastTradeState = {
 	isLose = false,
 	isHighTier = false,
 	otherPlayer = nil,
+	yourCount = 0,
+	theirCount = 0,
 	yourItems = {},
 	theirItems = {}
 }
@@ -978,7 +980,7 @@ local function slotCount(slot, labelText)
 		end
 
 		for _, desc in ipairs(slot:GetDescendants()) do
-			if desc:IsA("TextLabel") and desc.Visible and desc.Name ~= "ValueLabel" and desc.Name ~= "StabilityLabel" and desc.Name ~= "TierLabel" then
+			if (desc:IsA("TextLabel") or desc:IsA("TextButton")) and desc.Visible and desc.Name ~= "ValueLabel" and desc.Name ~= "StabilityLabel" and desc.Name ~= "TierLabel" then
 				local txt = tostring(desc.Text or "")
 				if txt:match("^[xX]%s*%d+$") or txt:match("^%d+%s*[xX]$") then
 					local n = textCount(txt)
@@ -1015,7 +1017,7 @@ local function ensureOverlayLabel(parent, name, text, yPos, height, trackList)
 	if not lbl then
 		lbl = Instance.new("TextLabel")
 		lbl.Name = name
-		lbl.Size = UDim2.new(0.9, 0, 0, height)
+		lbl.Size = UDim2.new(0.95, 0, 0, height)
 		lbl.TextXAlignment = Enum.TextXAlignment.Left
 		lbl.BackgroundTransparency = 1
 		lbl.TextScaled = true
@@ -1062,11 +1064,11 @@ local function resolveSlotNameLabel(child, container)
 	return nil
 end
 
-local function addValueLabel(parent, itemName, slot, isOffer)
+local function addValueLabel(parent, itemName, slot, isOffer, stackCount)
 	if not enabled or not parent then return end
 
 	local disp, _, stability, tier = lookupDisplayAndNumericValue(itemName, slot)
-	local count = slotCount(slot, itemName)
+	local count = stackCount or slotCount(slot, itemName)
 	if not disp then
 		destroyOverlayLabel(parent, "ValueLabel")
 		destroyOverlayLabel(parent, "StabilityLabel")
@@ -1086,6 +1088,9 @@ local function addValueLabel(parent, itemName, slot, isOffer)
 		else
 			displayText = shortenTierText(disp)
 		end
+	end
+	if count > 1 then
+		displayText = displayText .. " (x" .. tostring(count) .. ")"
 	end
 
 	local offerList = isOffer and createdLabels or nil
@@ -1122,7 +1127,7 @@ local function clearValueLabels()
 	end
 end
 
-local function processContainerDescendants(parent, isOffer)
+local function processContainerDescendants(parent, isOffer, groupCounts)
 	if not enabled or not parent then return end
 	for _, child in ipairs(parent:GetDescendants()) do
 		if child:IsA("GuiObject") then
@@ -1133,10 +1138,13 @@ local function processContainerDescendants(parent, isOffer)
 				local label = resolveSlotNameLabel(child, container)
 				if label then
 					local cnt = slotCount(child, label.Text)
-					local sig = tostring(label.Text) .. "|" .. tostring(icon.Image) .. "|" .. tostring(cnt) .. "|" .. tostring(valueSource)
+					local _, _, _, _, _, resolvedName = lookupDisplayAndNumericValue(label.Text, child)
+					local itemKey = cleanString(resolvedName or label.Text)
+					local effectiveCnt = (groupCounts and itemKey ~= "" and groupCounts[itemKey]) or cnt
+					local sig = tostring(label.Text) .. "|" .. tostring(icon.Image) .. "|" .. tostring(effectiveCnt) .. "|" .. tostring(valueSource)
 					if slotSigCache[child] ~= sig or not container:FindFirstChild("ValueLabel") then
 						slotSigCache[child] = sig
-						addValueLabel(container, label.Text, child, isOffer)
+						addValueLabel(container, label.Text, child, isOffer, effectiveCnt)
 					end
 				end
 			end
@@ -1198,10 +1206,13 @@ end
 
 local function inspectOffer(offer)
 	local total = 0
+	local totalCount = 0
 	local hasItems = false
 	local hasHighTier = false
 	local entries = {}
-	if not offer then return total, hasItems, hasHighTier, entries end
+	local stackedMap = {}
+	local stackedOrder = {}
+	if not offer then return total, hasItems, hasHighTier, entries, totalCount end
 
 	local seenSlots = {}
 	for _, child in ipairs(offer:GetDescendants()) do
@@ -1222,26 +1233,43 @@ local function inspectOffer(offer)
 					local unitVal = val or 0
 					local lineVal = unitVal * count
 					total = total + lineVal
+					totalCount = totalCount + count
 					if rarity and HIGH_TIER_RARITIES[tostring(rarity):lower()] then
 						hasHighTier = true
 					end
-					entries[#entries + 1] = {
-						rawName = label.Text,
-						name = resolvedName or label.Text,
-						count = count,
-						unitValue = unitVal,
-						totalValue = lineVal,
-						displayValue = disp or "N/A",
-						rarity = rarity or "unknown",
-						stability = stability,
-						demand = demand,
-						tier = tier
-					}
+					local itemKey = cleanString(resolvedName or label.Text)
+					if itemKey == "" then
+						itemKey = tostring(resolvedName or label.Text) .. "_" .. tostring(#stackedOrder + 1)
+					end
+					if not stackedMap[itemKey] then
+						stackedMap[itemKey] = {
+							rawName = label.Text,
+							name = resolvedName or label.Text,
+							count = count,
+							unitValue = unitVal,
+							totalValue = lineVal,
+							displayValue = disp or "N/A",
+							rarity = rarity or "unknown",
+							stability = stability,
+							demand = demand,
+							tier = tier
+						}
+						stackedOrder[#stackedOrder + 1] = itemKey
+					else
+						local st = stackedMap[itemKey]
+						st.count = st.count + count
+						st.totalValue = st.totalValue + lineVal
+					end
 				end
 			end
 		end
 	end
-	return total, hasItems, hasHighTier, entries
+
+	for _, k in ipairs(stackedOrder) do
+		entries[#entries + 1] = stackedMap[k]
+	end
+
+	return total, hasItems, hasHighTier, entries, totalCount
 end
 
 local function computeTradeVerdict(you, them, hasItems, isHighTier)
@@ -1359,7 +1387,7 @@ local function resolveOtherPlayer(tradeSection)
 	return nil
 end
 
-local function updateWFLBanner(you, them, hasItems, isHighTier, otherPlayer)
+local function updateWFLBanner(you, them, hasItems, isHighTier, otherPlayer, yourCount, theirCount)
 	local pg = LocalPlayer:FindFirstChild("PlayerGui")
 	if not pg then return end
 
@@ -1420,17 +1448,19 @@ local function updateWFLBanner(you, them, hasItems, isHighTier, otherPlayer)
 	local gainStr = gainValue > 0 and ("  |  +" .. fmt(gainValue)) or "  |  +0"
 	local oppStr = otherPlayer and (" (" .. tostring(otherPlayer) .. ")") or ""
 	banner.Visible = true
-	banner.Text = string.format("%s%s  |  You: %s  •  Them: %s%s", statusText, gainStr, fmt(you), fmt(them), oppStr)
+	banner.Text = string.format("%s%s  |  You (%d): %s  •  Them (%d): %s%s", statusText, gainStr, yourCount or 0, fmt(you), theirCount or 0, fmt(them), oppStr)
 	banner.TextColor3 = statusColor
 	return verdict, diff, gainValue, ratio
 end
 
-local function recordTradeSnapshot(active, you, them, diff, gainValue, ratio, verdict, isHighTier, otherPlayer, yourItems, theirItems)
+local function recordTradeSnapshot(active, you, them, diff, gainValue, ratio, verdict, isHighTier, otherPlayer, yourItems, theirItems, yourCount, theirCount)
 	local changed = (lastTradeState.active ~= active)
 		or (lastTradeState.yourValue ~= you)
 		or (lastTradeState.theirValue ~= them)
 		or (lastTradeState.verdict ~= verdict)
 		or (lastTradeState.otherPlayer ~= otherPlayer)
+		or (lastTradeState.yourCount ~= (yourCount or 0))
+		or (lastTradeState.theirCount ~= (theirCount or 0))
 
 	lastTradeState = {
 		active = active,
@@ -1446,6 +1476,8 @@ local function recordTradeSnapshot(active, you, them, diff, gainValue, ratio, ve
 		isLose = (verdict == "LOSE"),
 		isHighTier = isHighTier,
 		otherPlayer = otherPlayer,
+		yourCount = yourCount or 0,
+		theirCount = theirCount or 0,
 		yourItems = yourItems or {},
 		theirItems = theirItems or {}
 	}
@@ -1455,7 +1487,7 @@ local function recordTradeSnapshot(active, you, them, diff, gainValue, ratio, ve
 	end
 end
 
-local function applyOfferTotalTitle(offerFrame, total, hasItems, stateKeyBase, stateKeyTitle)
+local function applyOfferTotalTitle(offerFrame, total, count, hasItems, stateKeyBase, stateKeyTitle)
 	if not offerFrame then return end
 	local titleLbl = offerFrame:FindFirstChild("Title") or offerFrame:FindFirstChild("Title", true)
 	if not titleLbl or not titleLbl:IsA("TextLabel") then return end
@@ -1474,10 +1506,22 @@ local function applyOfferTotalTitle(offerFrame, total, hasItems, stateKeyBase, s
 		titleState[stateKeyBase] = base
 	end
 
-	local nextText = hasItems and (base .. "  [" .. fmt(total) .. "]") or base
+	local nextText = hasItems and (base .. "  [" .. tostring(count or 0) .. "x | " .. fmt(total) .. "]") or base
 	if titleLbl.Text ~= nextText then
 		titleLbl.Text = nextText
 	end
+end
+
+local function buildOfferGroupCounts(items)
+	local map = {}
+	if type(items) ~= "table" then return map end
+	for _, entry in ipairs(items) do
+		local k = cleanString(entry.name or entry.rawName)
+		if k ~= "" then
+			map[k] = (map[k] or 0) + (tonumber(entry.count) or 1)
+		end
+	end
+	return map
 end
 
 local function updateTitles(tradeSection)
@@ -1485,18 +1529,25 @@ local function updateTitles(tradeSection)
 	local yourOffer = tradeSection:FindFirstChild("YourOffer") or tradeSection:FindFirstChild("YourOffer", true)
 	local theirOffer = tradeSection:FindFirstChild("TheirOffer") or tradeSection:FindFirstChild("TheirOffer", true)
 
-	local you, youHasItems, youHasHighTier, yourItems = inspectOffer(yourOffer)
-	local them, themHasItems, themHasHighTier, theirItems = inspectOffer(theirOffer)
+	local you, youHasItems, youHasHighTier, yourItems, yourCount = inspectOffer(yourOffer)
+	local them, themHasItems, themHasHighTier, theirItems, theirCount = inspectOffer(theirOffer)
+
+	if yourOffer then
+		processContainerDescendants(yourOffer, true, buildOfferGroupCounts(yourItems))
+	end
+	if theirOffer then
+		processContainerDescendants(theirOffer, true, buildOfferGroupCounts(theirItems))
+	end
 
 	local hasItems = youHasItems or themHasItems
 	local isHighTier = youHasHighTier or themHasHighTier
 	local otherPlayer = resolveOtherPlayer(tradeSection)
 
-	local verdict, diff, gainValue, ratio = updateWFLBanner(you, them, hasItems, isHighTier, otherPlayer)
-	recordTradeSnapshot(true, you, them, diff, gainValue, ratio, verdict, isHighTier, otherPlayer, yourItems, theirItems)
+	local verdict, diff, gainValue, ratio = updateWFLBanner(you, them, hasItems, isHighTier, otherPlayer, yourCount, theirCount)
+	recordTradeSnapshot(true, you, them, diff, gainValue, ratio, verdict, isHighTier, otherPlayer, yourItems, theirItems, yourCount, theirCount)
 
-	applyOfferTotalTitle(yourOffer, you, youHasItems, "yourBase", "yourTitle")
-	applyOfferTotalTitle(theirOffer, them, themHasItems, "theirBase", "theirTitle")
+	applyOfferTotalTitle(yourOffer, you, yourCount, youHasItems, "yourBase", "yourTitle")
+	applyOfferTotalTitle(theirOffer, them, theirCount, themHasItems, "theirBase", "theirTitle")
 end
 
 local function resetTitlesIfTradeClosed()
@@ -1520,16 +1571,18 @@ local function resetTitlesIfTradeClosed()
 		titleState.theirBase = nil
 		titleState.theirTitle = nil
 		clearValueLabels()
-		recordTradeSnapshot(false, 0, 0, 0, 0, 0, "WAITING", false, nil, {}, {})
+		recordTradeSnapshot(false, 0, 0, 0, 0, 0, "WAITING", false, nil, {}, {}, 0, 0)
 	end
 end
 
 local function processTradeSection(sectionRoot)
 	if not sectionRoot then return end
 	local yourOffer = sectionRoot:FindFirstChild("YourOffer") or sectionRoot:FindFirstChild("YourOffer", true)
-	if yourOffer then processContainerDescendants(yourOffer, true) end
 	local theirOffer = sectionRoot:FindFirstChild("TheirOffer") or sectionRoot:FindFirstChild("TheirOffer", true)
-	if theirOffer then processContainerDescendants(theirOffer, true) end
+	local _, _, _, yourItems = inspectOffer(yourOffer)
+	local _, _, _, theirItems = inspectOffer(theirOffer)
+	if yourOffer then processContainerDescendants(yourOffer, true, buildOfferGroupCounts(yourItems)) end
+	if theirOffer then processContainerDescendants(theirOffer, true, buildOfferGroupCounts(theirItems)) end
 	updateTitles(sectionRoot)
 end
 
@@ -1752,14 +1805,16 @@ function MM2Values.GetTradeSummary(self)
 			isLose = false,
 			isHighTier = false,
 			otherPlayer = nil,
+			yourCount = 0,
+			theirCount = 0,
 			yourItems = {},
 			theirItems = {}
 		}
 	end
 	local yourOffer = section:FindFirstChild("YourOffer") or section:FindFirstChild("YourOffer", true)
 	local theirOffer = section:FindFirstChild("TheirOffer") or section:FindFirstChild("TheirOffer", true)
-	local you, youHasItems, youHasHighTier, yourItems = inspectOffer(yourOffer)
-	local them, themHasItems, themHasHighTier, theirItems = inspectOffer(theirOffer)
+	local you, youHasItems, youHasHighTier, yourItems, yourCount = inspectOffer(yourOffer)
+	local them, themHasItems, themHasHighTier, theirItems, theirCount = inspectOffer(theirOffer)
 	local hasItems = youHasItems or themHasItems
 	local isHighTier = youHasHighTier or themHasHighTier
 	local otherPlayer = resolveOtherPlayer(section)
@@ -1778,6 +1833,8 @@ function MM2Values.GetTradeSummary(self)
 		isLose = (verdict == "LOSE"),
 		isHighTier = isHighTier,
 		otherPlayer = otherPlayer,
+		yourCount = yourCount,
+		theirCount = theirCount,
 		yourItems = yourItems,
 		theirItems = theirItems
 	}
