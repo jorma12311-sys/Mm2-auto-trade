@@ -15,7 +15,15 @@ if not LocalPlayer then
 	LocalPlayer = Players.LocalPlayer
 end
 
-local RAW_JSON_URL = "https://raw.githubusercontent.com/Namedadude/Supreme-Values-MM2-Scraper/refs/heads/main/scraper/values.json?nocache=" .. tostring(math.random(1, 1000000))
+-- ============================================================
+-- Multi-URL value sources (fallback chain)
+-- ============================================================
+local RAW_JSON_URLS = {
+	"https://raw.githubusercontent.com/Namedadude/Supreme-Values-MM2-Scraper/refs/heads/main/scraper/values.json",
+	"https://cdn.jsdelivr.net/gh/Namedadude/Supreme-Values-MM2-Scraper@main/scraper/values.json",
+	"https://raw.githack.com/Namedadude/Supreme-Values-MM2-Scraper/main/scraper/values.json",
+}
+
 local WHITE = Color3.fromRGB(255, 255, 255)
 local BLACK = Color3.fromRGB(0, 0, 0)
 local COLOR_WIN = Color3.fromRGB(85, 255, 127)
@@ -50,6 +58,7 @@ local DatabaseExact = {}
 local DatabaseByName = {}
 local DatabaseSingle = {}
 local valueSource = "none"
+local valueVersion = 0
 
 local Sync = nil
 local syncAssetIndex = {}
@@ -175,34 +184,66 @@ local function getWordVariations(base)
 	return res
 end
 
-local function httpGet(url)
-	local ok, res = pcall(function()
-		local fn = (syn and syn.request) or (http and http.request) or http_request or request or (fluxus and fluxus.request)
-		if fn then
-			local response = fn({ Url = url, Method = "GET" })
-			if type(response) == "table" then
-				return response.Body or response.body
+-- ============================================================
+-- HTTP GET with retry (uses request/HttpGet/HttpAsync fallbacks)
+-- ============================================================
+local function httpGetOnce(url)
+	local fn = (syn and syn.request) or (http and http.request) or http_request or request or (fluxus and fluxus.request)
+	if fn then
+		local ok, res = pcall(fn, { Url = url, Method = "GET" })
+		if ok and res then
+			if type(res) == "table" then
+				local body = res.Body or res.body
+				if type(body) == "string" and #body > 10 then
+					return body
+				end
+			elseif type(res) == "string" and #res > 10 then
+				return res
 			end
-			return response
 		end
-		return game:HttpGet(url)
-	end)
-	if ok and type(res) == "string" and #res > 10 then
-		return res
+	end
+	local ok2, res2 = pcall(function() return game:HttpGet(url) end)
+	if ok2 and type(res2) == "string" and #res2 > 10 then
+		return res2
+	end
+	local ok3, res3 = pcall(function() return game:HttpGetAsync(url) end)
+	if ok3 and type(res3) == "string" and #res3 > 10 then
+		return res3
 	end
 	return nil
 end
 
+local function httpGet(url, maxAttempts)
+	maxAttempts = maxAttempts or 2
+	for attempt = 1, maxAttempts do
+		local body = httpGetOnce(url)
+		if body then return body end
+		if attempt < maxAttempts then
+			task.wait(0.35 * attempt)
+		end
+	end
+	return nil
+end
+
+local function withCacheBust(url)
+	if not url then return url end
+	local sep = url:find("?") and "&" or "?"
+	return url .. sep .. "nocache=" .. tostring(math.random(1, 1000000)) .. "_" .. tostring(os.time())
+end
+
+-- ============================================================
+-- Numeric value parsing (handles k/m/b/t, commas, $)
+-- ============================================================
 local function parseNumericValue(info, valStr)
 	if type(info) == "table" and info.numericValue ~= nil then
 		local n = tonumber(info.numericValue)
 		if n then return n end
 	end
 	local lower = tostring(valStr or ""):lower()
-	if lower == "" or lower == "n/a" or lower:match("^x") or lower:match("t1") then
+	if lower == "" or lower == "n/a" or lower:match("^x") or lower:match("^t1") then
 		return 0
 	end
-	local stripped = lower:gsub(",", "")
+	local stripped = lower:gsub(",", ""):gsub("%$", ""):gsub("%s+", "")
 	local mult = 1
 	if stripped:match("k$") then
 		mult = 1000
@@ -213,15 +254,31 @@ local function parseNumericValue(info, valStr)
 	elseif stripped:match("b$") then
 		mult = 1000000000
 		stripped = stripped:sub(1, -2)
+	elseif stripped:match("t$") then
+		mult = 1000000000000
+		stripped = stripped:sub(1, -2)
 	end
 	local num = tonumber(stripped)
 	return num and (num * mult) or 0
 end
 
+-- ============================================================
+-- Live value loading (multi-URL + retry)
+-- ============================================================
 local function loadLiveValues()
-	local body = httpGet(RAW_JSON_URL)
+	local body
+	local lastErr = "no response"
+	for _, baseUrl in ipairs(RAW_JSON_URLS) do
+		local got = httpGet(withCacheBust(baseUrl), 2)
+		if got then
+			body = got
+			break
+		end
+		lastErr = "no response from " .. baseUrl
+	end
+
 	if not body then
-		valueSource = "failed"
+		valueSource = "failed (" .. lastErr .. ")"
 		return false
 	end
 
@@ -229,13 +286,13 @@ local function loadLiveValues()
 		return HttpService:JSONDecode(body)
 	end)
 	if not ok or type(data) ~= "table" then
-		valueSource = "failed"
+		valueSource = "failed (bad json)"
 		return false
 	end
 
 	local items = data.items or data
 	if type(items) ~= "table" then
-		valueSource = "failed"
+		valueSource = "failed (no items)"
 		return false
 	end
 
@@ -245,8 +302,8 @@ local function loadLiveValues()
 	detailsCache = {}
 	valueCache = {}
 	slotSigCache = setmetatable({}, { __mode = "k" })
-	local count = 0
 
+	local count = 0
 	for key, info in pairs(items) do
 		if type(info) == "table" then
 			local valStr = tostring(info.value or "N/A")
@@ -306,15 +363,30 @@ local function loadLiveValues()
 	end
 
 	if count < 1 then
-		valueSource = "failed"
+		valueSource = "failed (empty db)"
 		return false
 	end
 
+	valueVersion = valueVersion + 1
 	valueSource = "live (" .. tostring(count) .. ")"
 	return true
 end
 
-loadLiveValues()
+local initialLoadOk = loadLiveValues()
+
+-- Background retry loop if initial fetch failed
+task.spawn(function()
+	local attempts = 0
+	while alive and not initialLoadOk and attempts < 10 do
+		attempts = attempts + 1
+		task.wait(3 + attempts * 2)
+		if not alive then break end
+		if loadLiveValues() then
+			initialLoadOk = true
+			break
+		end
+	end
+end)
 
 local function extractAssetId(img)
 	if type(img) ~= "string" or img == "" then return nil end
@@ -388,25 +460,32 @@ local function buildSyncAssetIndex()
 	slotSigCache = setmetatable({}, { __mode = "k" })
 end
 
+-- Sync module load with retry
 task.spawn(function()
-	local ok, mod = pcall(function()
-		local root = ReplicatedStorage:FindFirstChild("ReplicatedStorage") or ReplicatedStorage
-		local db = root:FindFirstChild("Database") or root:WaitForChild("Database", 5)
-		local syncMod = db and (db:FindFirstChild("Sync") or db:WaitForChild("Sync", 5))
-		if not syncMod then
-			for _, d in ipairs(ReplicatedStorage:GetDescendants()) do
-				if d:IsA("ModuleScript") and d.Name == "Sync" then
-					syncMod = d
-					break
+	local attempts = 0
+	while alive and not Sync and attempts < 30 do
+		attempts = attempts + 1
+		local ok, mod = pcall(function()
+			local root = ReplicatedStorage:FindFirstChild("ReplicatedStorage") or ReplicatedStorage
+			local db = root:FindFirstChild("Database") or root:WaitForChild("Database", 5)
+			local syncMod = db and (db:FindFirstChild("Sync") or db:WaitForChild("Sync", 5))
+			if not syncMod then
+				for _, d in ipairs(ReplicatedStorage:GetDescendants()) do
+					if d:IsA("ModuleScript") and d.Name == "Sync" then
+						syncMod = d
+						break
+					end
 				end
 			end
+			if not syncMod then return nil end
+			return require(syncMod)
+		end)
+		if ok and mod then
+			Sync = mod
+			pcall(buildSyncAssetIndex)
+			break
 		end
-		if not syncMod then return nil end
-		return require(syncMod)
-	end)
-	if ok and mod then
-		Sync = mod
-		pcall(buildSyncAssetIndex)
+		task.wait(2)
 	end
 end)
 
@@ -881,7 +960,7 @@ local function lookupDisplayAndNumericValue(displayName, slot)
 	local slotPath = slot and ((slot.Parent and slot.Parent.Name .. "/" .. slot.Name) or slot.Name) or ""
 	local cacheKey = tostring(displayName) .. "_" .. tostring(assetId or "nil") .. "_" .. slotPath
 	local cached = valueCache[cacheKey]
-	if cached and (cached.fromSync or not Sync) then
+	if cached and (cached.fromSync or not Sync) and cached.version == valueVersion then
 		return cached.disp, cached.val, cached.stability, cached.tier, cached.rarity, cached.resolvedName, cached.demand
 	end
 
@@ -892,13 +971,13 @@ local function lookupDisplayAndNumericValue(displayName, slot)
 
 	if not englishName or englishName == "" then
 		if Sync ~= nil and assetId ~= nil then
-			valueCache[cacheKey] = { disp = "N/A", val = 0, stability = "N/A", tier = nil, rarity = rarity or "unknown", resolvedName = displayName, demand = nil, fromSync = true }
+			valueCache[cacheKey] = { disp = "N/A", val = 0, stability = "N/A", tier = nil, rarity = rarity or "unknown", resolvedName = displayName, demand = nil, fromSync = true, version = valueVersion }
 		end
 		return "N/A", 0, "N/A", nil, rarity or "unknown", displayName, nil
 	end
 
 	if itemType and UNTRADABLE_TYPES[itemType] then
-		valueCache[cacheKey] = { disp = nil, val = 0, stability = nil, tier = nil, rarity = rarity or "unknown", resolvedName = englishName, demand = nil, fromSync = (Sync ~= nil) }
+		valueCache[cacheKey] = { disp = nil, val = 0, stability = nil, tier = nil, rarity = rarity or "unknown", resolvedName = englishName, demand = nil, fromSync = (Sync ~= nil), version = valueVersion }
 		return nil, 0, nil, nil, rarity or "unknown", englishName, nil
 	end
 
@@ -914,13 +993,14 @@ local function lookupDisplayAndNumericValue(displayName, slot)
 			rarity = resolvedRarity,
 			resolvedName = resolvedName,
 			demand = match.demand,
-			fromSync = (Sync ~= nil)
+			fromSync = (Sync ~= nil),
+			version = valueVersion
 		}
 		return match.value, match.val or 0, match.stability, match.tier, resolvedRarity, resolvedName, match.demand
 	end
 
 	if Sync ~= nil and assetId ~= nil then
-		valueCache[cacheKey] = { disp = "N/A", val = 0, stability = "N/A", tier = nil, rarity = rarity or "unknown", resolvedName = englishName, demand = nil, fromSync = true }
+		valueCache[cacheKey] = { disp = "N/A", val = 0, stability = "N/A", tier = nil, rarity = rarity or "unknown", resolvedName = englishName, demand = nil, fromSync = true, version = valueVersion }
 	end
 	return "N/A", 0, "N/A", nil, rarity or "unknown", englishName, nil
 end
@@ -1141,7 +1221,7 @@ local function processContainerDescendants(parent, isOffer, groupCounts)
 					local _, _, _, _, _, resolvedName = lookupDisplayAndNumericValue(label.Text, child)
 					local itemKey = cleanString(resolvedName or label.Text)
 					local effectiveCnt = (groupCounts and itemKey ~= "" and groupCounts[itemKey]) or cnt
-					local sig = tostring(label.Text) .. "|" .. tostring(icon.Image) .. "|" .. tostring(effectiveCnt) .. "|" .. tostring(valueSource)
+					local sig = tostring(label.Text) .. "|" .. tostring(icon.Image) .. "|" .. tostring(effectiveCnt) .. "|" .. tostring(valueSource) .. "|" .. tostring(valueVersion)
 					if slotSigCache[child] ~= sig or not container:FindFirstChild("ValueLabel") then
 						slotSigCache[child] = sig
 						addValueLabel(container, label.Text, child, isOffer, effectiveCnt)
@@ -1658,7 +1738,7 @@ task.spawn(function()
 					if container and container.Visible then
 						local items = container:FindFirstChild("Items")
 						if items and items.Visible then processContainerDescendants(items, false) end
-						local items2 = container and container:FindFirstChild("Items2")
+						local items2 = container:FindFirstChild("Items2")
 						if items2 and items2.Visible then processContainerDescendants(items2, false) end
 					end
 
@@ -1760,11 +1840,56 @@ function MM2Values.Destroy(self)
 end
 
 function MM2Values.Reload(self)
-	return loadLiveValues()
+	if not alive then return false, "destroyed" end
+	local ok = loadLiveValues()
+	return ok, valueSource
+end
+
+function MM2Values.Refresh(self)
+	return MM2Values.Reload(MM2Values)
 end
 
 function MM2Values.GetSource(self)
 	return valueSource
+end
+
+function MM2Values.IsLoaded(self)
+	return valueSource:find("^live") ~= nil
+end
+
+function MM2Values.WaitForValues(selfOrTimeout, maybeTimeout)
+	local timeout
+	if selfOrTimeout == MM2Values then
+		timeout = maybeTimeout or 10
+	else
+		timeout = selfOrTimeout or 10
+	end
+	local deadline = tick() + timeout
+	while tick() < deadline do
+		if valueSource:find("^live") then return true end
+		task.wait(0.1)
+	end
+	return valueSource:find("^live") ~= nil
+end
+
+function MM2Values.GetStats(self)
+	local exactCount = 0
+	for _ in pairs(DatabaseExact) do exactCount = exactCount + 1 end
+	local nameCount = 0
+	for _ in pairs(DatabaseByName) do nameCount = nameCount + 1 end
+	local singleCount = 0
+	for _ in pairs(DatabaseSingle) do singleCount = singleCount + 1 end
+	return {
+		source = valueSource,
+		version = valueVersion,
+		exactEntries = exactCount,
+		nameVariants = nameCount,
+		singleEntries = singleCount,
+		syncLoaded = Sync ~= nil,
+		syncIndexed = indexBuilt,
+		enabled = enabled,
+		alive = alive,
+	}
 end
 
 function MM2Values.IsTradeActive(self)
@@ -1780,6 +1905,24 @@ function MM2Values.GetItemValue(selfOrName, maybeName)
 	return disp, val or 0, {
 		name = resolvedName or tostring(name),
 		displayValue = disp or "N/A",
+		numericValue = val or 0,
+		rarity = rarity,
+		stability = stability,
+		demand = demand,
+		tier = tier
+	}
+end
+
+function MM2Values.GetItemInfo(selfOrName, maybeName)
+	local name = (selfOrName == MM2Values) and maybeName or selfOrName
+	if not name or tostring(name) == "" then
+		return nil
+	end
+	local disp, val, stability, tier, rarity, resolvedName, demand = lookupDisplayAndNumericValue(tostring(name), nil)
+	if not disp then return nil end
+	return {
+		name = resolvedName or tostring(name),
+		displayValue = disp,
 		numericValue = val or 0,
 		rarity = rarity,
 		stability = stability,
@@ -1910,6 +2053,8 @@ _G.MM2Values = MM2Values
 _G.SetMM2ValuesEnabled = setEnabled
 _G.ToggleMM2Values = toggleEnabled
 _G.IsMM2ValuesEnabled = isEnabled
+_G.RefreshMM2Values = function() return MM2Values.Reload(MM2Values) end
+_G.MM2ValuesReady = function() return valueSource:find("^live") ~= nil end
 
 if type(getgenv) == "function" then
 	local g = getgenv()
@@ -1918,6 +2063,8 @@ if type(getgenv) == "function" then
 		g.SetMM2ValuesEnabled = setEnabled
 		g.ToggleMM2Values = toggleEnabled
 		g.IsMM2ValuesEnabled = isEnabled
+		g.RefreshMM2Values = function() return MM2Values.Reload(MM2Values) end
+		g.MM2ValuesReady = function() return valueSource:find("^live") ~= nil end
 	end
 end
 
