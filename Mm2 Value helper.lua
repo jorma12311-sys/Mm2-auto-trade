@@ -15,14 +15,7 @@ if not LocalPlayer then
 	LocalPlayer = Players.LocalPlayer
 end
 
--- ============================================================
--- Multi-URL value sources (fallback chain)
--- ============================================================
-local RAW_JSON_URLS = {
-	"https://raw.githubusercontent.com/Namedadude/Supreme-Values-MM2-Scraper/refs/heads/main/scraper/values.json",
-	"https://cdn.jsdelivr.net/gh/Namedadude/Supreme-Values-MM2-Scraper@main/scraper/values.json",
-	"https://raw.githack.com/Namedadude/Supreme-Values-MM2-Scraper/main/scraper/values.json",
-}
+local VALUE_URL = "https://raw.githubusercontent.com/Namedadude/Supreme-Values-MM2-Scraper/refs/heads/main/scraper/values.json"
 
 local WHITE = Color3.fromRGB(255, 255, 255)
 local BLACK = Color3.fromRGB(0, 0, 0)
@@ -36,7 +29,7 @@ local HIGH_TIER_RARITIES = {
 	chroma = true,
 	vintage = true,
 	unique = true,
-	corrupt = true
+	corrupt = true,
 }
 
 local UNTRADABLE_TYPES = {
@@ -51,7 +44,7 @@ local UNTRADABLE_TYPES = {
 	toy = true,
 	toys = true,
 	mysterybox = true,
-	itembundle = true
+	itembundle = true,
 }
 
 local DatabaseExact = {}
@@ -77,7 +70,7 @@ local titleState = {
 	yourBase = nil,
 	yourTitle = nil,
 	theirBase = nil,
-	theirTitle = nil
+	theirTitle = nil,
 }
 
 local lastTradeState = {
@@ -97,9 +90,13 @@ local lastTradeState = {
 	yourCount = 0,
 	theirCount = 0,
 	yourItems = {},
-	theirItems = {}
+	theirItems = {},
 }
 local tradeListeners = {}
+
+local function now()
+	return os.clock()
+end
 
 local function fireTradeListeners(state)
 	for i = #tradeListeners, 1, -1 do
@@ -116,7 +113,7 @@ local function cleanString(s)
 	s = s:gsub("[\194\160\226\128\139\239\187\191]", " ")
 	s = s:gsub("^%s+", ""):gsub("%s+$", "")
 	s = s:gsub("[\226\128\153\226\128\152`]", "'")
-	s = s:gsub("’", "'"):gsub("`", "'")
+	s = s:gsub("\226\128\153", "'"):gsub("`", "'")
 	s = s:gsub("%s*%b()", ""):gsub("%s*%b[]", "")
 	s = s:gsub("%s*[xX]%s*%d+%s*$", "")
 	s = s:gsub("^%s*%d+%s*[xX]%s+", "")
@@ -184,13 +181,11 @@ local function getWordVariations(base)
 	return res
 end
 
--- ============================================================
--- HTTP GET with retry (uses request/HttpGet/HttpAsync fallbacks)
--- ============================================================
+local httpReq = (syn and syn.request) or (http and http.request) or http_request or request or (fluxus and fluxus.request)
+
 local function httpGetOnce(url)
-	local fn = (syn and syn.request) or (http and http.request) or http_request or request or (fluxus and fluxus.request)
-	if fn then
-		local ok, res = pcall(fn, { Url = url, Method = "GET" })
+	if httpReq then
+		local ok, res = pcall(httpReq, { Url = url, Method = "GET" })
 		if ok and res then
 			if type(res) == "table" then
 				local body = res.Body or res.body
@@ -227,13 +222,10 @@ end
 
 local function withCacheBust(url)
 	if not url then return url end
-	local sep = url:find("?") and "&" or "?"
+	local sep = url:find("?", 1, true) and "&" or "?"
 	return url .. sep .. "nocache=" .. tostring(math.random(1, 1000000)) .. "_" .. tostring(os.time())
 end
 
--- ============================================================
--- Numeric value parsing (handles k/m/b/t, commas, $)
--- ============================================================
 local function parseNumericValue(info, valStr)
 	if type(info) == "table" and info.numericValue ~= nil then
 		local n = tonumber(info.numericValue)
@@ -262,23 +254,16 @@ local function parseNumericValue(info, valStr)
 	return num and (num * mult) or 0
 end
 
--- ============================================================
--- Live value loading (multi-URL + retry)
--- ============================================================
-local function loadLiveValues()
-	local body
-	local lastErr = "no response"
-	for _, baseUrl in ipairs(RAW_JSON_URLS) do
-		local got = httpGet(withCacheBust(baseUrl), 2)
-		if got then
-			body = got
-			break
-		end
-		lastErr = "no response from " .. baseUrl
+local function markLoadFailure(reason)
+	if not valueSource:find("^live") then
+		valueSource = "failed (" .. reason .. ")"
 	end
+end
 
+local function loadLiveValues()
+	local body = httpGet(withCacheBust(VALUE_URL), 2)
 	if not body then
-		valueSource = "failed (" .. lastErr .. ")"
+		markLoadFailure("no response")
 		return false
 	end
 
@@ -286,29 +271,26 @@ local function loadLiveValues()
 		return HttpService:JSONDecode(body)
 	end)
 	if not ok or type(data) ~= "table" then
-		valueSource = "failed (bad json)"
+		markLoadFailure("bad json")
 		return false
 	end
 
 	local items = data.items or data
 	if type(items) ~= "table" then
-		valueSource = "failed (no items)"
+		markLoadFailure("no items")
 		return false
 	end
 
-	DatabaseExact = {}
-	DatabaseByName = {}
-	DatabaseSingle = {}
-	detailsCache = {}
-	valueCache = {}
-	slotSigCache = setmetatable({}, { __mode = "k" })
-
+	local newExact = {}
+	local newByName = {}
+	local newSingle = {}
 	local count = 0
+
 	for key, info in pairs(items) do
 		if type(info) == "table" then
 			local valStr = tostring(info.value or "N/A")
 			local num = parseNumericValue(info, valStr)
-			local keyLower = tostring(key):lower():gsub("’", "'")
+			local keyLower = tostring(key):lower():gsub("\226\128\153", "'")
 			local rarityLower = info.rarity and tostring(info.rarity):lower() or "unknown"
 			local entry = {
 				key = keyLower,
@@ -321,33 +303,33 @@ local function loadLiveValues()
 				rarity = rarityLower,
 				year = info.year and tonumber(info.year) or nil,
 				tier = info.tier,
-				isChroma = (info.isChroma == true) or (rarityLower == "chroma") or keyLower:find("^chroma") ~= nil
+				isChroma = (info.isChroma == true) or (rarityLower == "chroma") or keyLower:find("^chroma") ~= nil,
 			}
 
-			DatabaseExact[keyLower] = entry
+			newExact[keyLower] = entry
 
 			local base = cleanString(entry.name)
 			if base ~= "" then
 				if entry.year then
 					local yrStr = tostring(entry.year)
-					DatabaseExact[base .. yrStr] = entry
-					DatabaseExact[base .. " " .. yrStr] = entry
-					DatabaseExact[base .. " (" .. yrStr .. ")"] = entry
+					newExact[base .. yrStr] = entry
+					newExact[base .. " " .. yrStr] = entry
+					newExact[base .. " (" .. yrStr .. ")"] = entry
 				end
-				addNameVariant(DatabaseByName, base, entry)
+				addNameVariant(newByName, base, entry)
 				for _, var in ipairs(getWordVariations(base)) do
 					if var ~= base then
-						addNameVariant(DatabaseByName, var, entry)
+						addNameVariant(newByName, var, entry)
 					end
 				end
 			end
 
 			local rawNameClean = cleanString(info.name)
 			if rawNameClean ~= "" and rawNameClean ~= base then
-				addNameVariant(DatabaseByName, rawNameClean, entry)
+				addNameVariant(newByName, rawNameClean, entry)
 				for _, var in ipairs(getWordVariations(rawNameClean)) do
 					if var ~= rawNameClean then
-						addNameVariant(DatabaseByName, var, entry)
+						addNameVariant(newByName, var, entry)
 					end
 				end
 			end
@@ -356,17 +338,23 @@ local function loadLiveValues()
 		end
 	end
 
-	for base, list in pairs(DatabaseByName) do
-		if #list == 1 then
-			DatabaseSingle[base] = list[1]
-		end
-	end
-
 	if count < 1 then
-		valueSource = "failed (empty db)"
+		markLoadFailure("empty db")
 		return false
 	end
 
+	for base, list in pairs(newByName) do
+		if #list == 1 then
+			newSingle[base] = list[1]
+		end
+	end
+
+	DatabaseExact = newExact
+	DatabaseByName = newByName
+	DatabaseSingle = newSingle
+	detailsCache = {}
+	valueCache = {}
+	slotSigCache = setmetatable({}, { __mode = "k" })
 	valueVersion = valueVersion + 1
 	valueSource = "live (" .. tostring(count) .. ")"
 	return true
@@ -374,7 +362,6 @@ end
 
 local initialLoadOk = loadLiveValues()
 
--- Background retry loop if initial fetch failed
 task.spawn(function()
 	local attempts = 0
 	while alive and not initialLoadOk and attempts < 10 do
@@ -390,11 +377,12 @@ end)
 
 local function extractAssetId(img)
 	if type(img) ~= "string" or img == "" then return nil end
-	local id = img:lower():match("[?&]assetid=(%d+)")
-		or img:lower():match("[?&]id=(%d+)")
-		or img:lower():match("rbxassetid://(%d+)")
-		or img:lower():match("id=(%d+)")
-		or img:lower():match("(%d+)")
+	local lower = img:lower()
+	local id = lower:match("[?&]assetid=(%d+)")
+		or lower:match("[?&]id=(%d+)")
+		or lower:match("rbxassetid://(%d+)")
+		or lower:match("id=(%d+)")
+		or lower:match("(%d+)")
 	return id and tonumber(id) or nil
 end
 
@@ -460,7 +448,6 @@ local function buildSyncAssetIndex()
 	slotSigCache = setmetatable({}, { __mode = "k" })
 end
 
--- Sync module load with retry
 task.spawn(function()
 	local attempts = 0
 	while alive and not Sync and attempts < 30 do
@@ -492,7 +479,22 @@ end)
 local function getSlotMeta(slot)
 	if not slot then return nil end
 	local cached = slotMetaCache[slot]
-	if cached then return cached end
+	local icon = cached and cached.icon
+	local amountLabel = cached and cached.amountLabel
+
+	if not icon or not icon.Parent then
+		icon = slot:FindFirstChild("Icon", true) or slot:FindFirstChild("ItemIcon", true)
+	end
+	if not amountLabel or not amountLabel.Parent then
+		amountLabel = nil
+		for _, d in ipairs(slot:GetDescendants()) do
+			local dName = d.Name:lower()
+			if (dName == "amount" or dName == "quantity" or dName == "count" or dName == "stack") and (d:IsA("TextLabel") or d:IsA("TextButton") or d:IsA("TextBox")) then
+				amountLabel = d
+				break
+			end
+		end
+	end
 
 	local itemId = slot:GetAttribute("ItemID") or slot:GetAttribute("ID") or slot:GetAttribute("ItemId")
 	if not itemId then
@@ -512,20 +514,10 @@ local function getSlotMeta(slot)
 		end
 	end
 
-	local icon = slot:FindFirstChild("Icon", true) or slot:FindFirstChild("ItemIcon", true)
-	local amountLabel = nil
-	for _, d in ipairs(slot:GetDescendants()) do
-		local dName = d.Name:lower()
-		if (dName == "amount" or dName == "quantity" or dName == "count" or dName == "stack") and (d:IsA("TextLabel") or d:IsA("TextButton") or d:IsA("TextBox")) then
-			amountLabel = d
-			break
-		end
-	end
-
 	local meta = {
 		itemId = itemId and tostring(itemId) or nil,
 		icon = (icon and icon:IsA("ImageLabel")) and icon or nil,
-		amountLabel = amountLabel
+		amountLabel = amountLabel,
 	}
 	slotMetaCache[slot] = meta
 	return meta
@@ -746,8 +738,8 @@ local function getItemDetails(slot, displayName)
 			for _, c in ipairs(p:GetChildren()) do
 				if c:IsA("GuiObject") and c.Visible then
 					local cName = c.Name:lower()
-					if cName:find("chroma") or cName:find("хрома") then return true end
-					if c:IsA("TextLabel") and (c.Text:lower():find("chroma") or c.Text:lower():find("хрома")) then return true end
+					if cName:find("chroma") or cName:find("\209\133\209\128\208\190\208\188\208\176") then return true end
+					if c:IsA("TextLabel") and (c.Text:lower():find("chroma") or c.Text:lower():find("\209\133\209\128\208\190\208\188\208\176")) then return true end
 				end
 			end
 			return false
@@ -759,7 +751,7 @@ local function getItemDetails(slot, displayName)
 	end
 
 	local dispLower = displayName and tostring(displayName):lower() or ""
-	if dispLower:find("chroma") or dispLower:find("хрома") then
+	if dispLower:find("chroma") or dispLower:find("\209\133\209\128\208\190\208\188\208\176") then
 		isChroma = true
 	end
 
@@ -785,7 +777,7 @@ local function getItemDetails(slot, displayName)
 		itemType = itemType,
 		isChroma = isChroma,
 		year = year,
-		fromSync = (Sync ~= nil)
+		fromSync = (Sync ~= nil),
 	}
 
 	return englishName, rarity, itemType, isChroma, year
@@ -808,7 +800,7 @@ end
 local function smartMatchDatabase(englishName, itemType, rarity, year, isChroma)
 	if not englishName or englishName == "" then return nil end
 
-	local cleanName = tostring(englishName):lower():gsub("’", "'"):gsub("^%s+", ""):gsub("%s+$", "")
+	local cleanName = tostring(englishName):lower():gsub("\226\128\153", "'"):gsub("^%s+", ""):gsub("%s+$", "")
 
 	local exact = DatabaseExact[cleanName]
 	if exact and not isWeaponPetConflict(itemType, exact.type) then
@@ -994,7 +986,7 @@ local function lookupDisplayAndNumericValue(displayName, slot)
 			resolvedName = resolvedName,
 			demand = match.demand,
 			fromSync = (Sync ~= nil),
-			version = valueVersion
+			version = valueVersion,
 		}
 		return match.value, match.val or 0, match.stability, match.tier, resolvedRarity, resolvedName, match.demand
 	end
@@ -1054,13 +1046,14 @@ local function slotCount(slot, labelText)
 		end
 
 		local meta = getSlotMeta(slot)
-		if meta and meta.amountLabel and meta.amountLabel.Parent and meta.amountLabel.Visible then
-			local n = textCount(tostring(meta.amountLabel.Text or ""))
+		local checkedLabel = meta and meta.amountLabel
+		if checkedLabel and checkedLabel.Parent and checkedLabel.Visible then
+			local n = textCount(tostring(checkedLabel.Text or ""))
 			if n and n > 1 then return n end
 		end
 
 		for _, desc in ipairs(slot:GetDescendants()) do
-			if (desc:IsA("TextLabel") or desc:IsA("TextButton")) and desc.Visible and desc.Name ~= "ValueLabel" and desc.Name ~= "StabilityLabel" and desc.Name ~= "TierLabel" then
+			if desc ~= checkedLabel and (desc:IsA("TextLabel") or desc:IsA("TextButton")) and desc.Visible and desc.Name ~= "ValueLabel" and desc.Name ~= "StabilityLabel" and desc.Name ~= "TierLabel" then
 				local txt = tostring(desc.Text or "")
 				if txt:match("^[xX]%s*%d+$") or txt:match("^%d+%s*[xX]$") then
 					local n = textCount(txt)
@@ -1075,6 +1068,7 @@ local function slotCount(slot, labelText)
 			or tonumber(labelText:match("%s*(%d+)%s*[xX]%s*$"))
 			or tonumber(labelText:match("^%s*(%d+)%s*[xX]%s+"))
 			or tonumber(labelText:match("^%s*[xX]%s*(%d+)%s+"))
+			or tonumber(labelText:match("[%(%[]%s*[xX]%s*(%d+)%s*[%)%]]"))
 		if n and n > 0 then return n end
 	end
 
@@ -1147,7 +1141,7 @@ end
 local function addValueLabel(parent, itemName, slot, isOffer, stackCount)
 	if not enabled or not parent then return end
 
-	local disp, _, stability, tier = lookupDisplayAndNumericValue(itemName, slot)
+	local disp, val, stability, tier = lookupDisplayAndNumericValue(itemName, slot)
 	local count = stackCount or slotCount(slot, itemName)
 	if not disp then
 		destroyOverlayLabel(parent, "ValueLabel")
@@ -1157,17 +1151,12 @@ local function addValueLabel(parent, itemName, slot, isOffer, stackCount)
 	end
 
 	local displayText
-	if disp:lower() == "n/a" then
+	if (val or 0) > 0 then
+		displayText = fmt(val * count)
+	elseif disp:lower() == "n/a" then
 		displayText = "N/A"
-	elseif disp:sub(1, 1):lower() == "x" then
-		displayText = shortenTierText(disp)
 	else
-		local num = tonumber((disp:gsub(",", "")))
-		if num then
-			displayText = fmt(num * count)
-		else
-			displayText = shortenTierText(disp)
-		end
+		displayText = shortenTierText(disp)
 	end
 	if count > 1 then
 		displayText = displayText .. " (x" .. tostring(count) .. ")"
@@ -1332,7 +1321,7 @@ local function inspectOffer(offer)
 							rarity = rarity or "unknown",
 							stability = stability,
 							demand = demand,
-							tier = tier
+							tier = tier,
 						}
 						stackedOrder[#stackedOrder + 1] = itemKey
 					else
@@ -1469,7 +1458,7 @@ end
 
 local function updateWFLBanner(you, them, hasItems, isHighTier, otherPlayer, yourCount, theirCount)
 	local pg = LocalPlayer:FindFirstChild("PlayerGui")
-	if not pg then return end
+	if not pg then return "WAITING", 0, 0, 0 end
 
 	local hud = pg:FindFirstChild("MM2ValuesWFL_HUD")
 	if not hud then
@@ -1520,7 +1509,7 @@ local function updateWFLBanner(you, them, hasItems, isHighTier, otherPlayer, you
 	local verdict, diff, gainValue, ratio, statusText, statusColor = computeTradeVerdict(you, them, hasItems, isHighTier)
 	if verdict == "WAITING" then
 		banner.Visible = true
-		banner.Text = otherPlayer and ("TRADING W/ " .. tostring(otherPlayer) .. "  •  WAITING...") or statusText
+		banner.Text = otherPlayer and ("TRADING W/ " .. tostring(otherPlayer) .. "  \226\128\162  WAITING...") or statusText
 		banner.TextColor3 = statusColor
 		return verdict, diff, gainValue, ratio
 	end
@@ -1528,7 +1517,7 @@ local function updateWFLBanner(you, them, hasItems, isHighTier, otherPlayer, you
 	local gainStr = gainValue > 0 and ("  |  +" .. fmt(gainValue)) or "  |  +0"
 	local oppStr = otherPlayer and (" (" .. tostring(otherPlayer) .. ")") or ""
 	banner.Visible = true
-	banner.Text = string.format("%s%s  |  You (%d): %s  •  Them (%d): %s%s", statusText, gainStr, yourCount or 0, fmt(you), theirCount or 0, fmt(them), oppStr)
+	banner.Text = string.format("%s%s  |  You (%d): %s  \226\128\162  Them (%d): %s%s", statusText, gainStr, yourCount or 0, fmt(you), theirCount or 0, fmt(them), oppStr)
 	banner.TextColor3 = statusColor
 	return verdict, diff, gainValue, ratio
 end
@@ -1559,7 +1548,7 @@ local function recordTradeSnapshot(active, you, them, diff, gainValue, ratio, ve
 		yourCount = yourCount or 0,
 		theirCount = theirCount or 0,
 		yourItems = yourItems or {},
-		theirItems = theirItems or {}
+		theirItems = theirItems or {},
 	}
 
 	if changed then
@@ -1604,7 +1593,7 @@ local function buildOfferGroupCounts(items)
 	return map
 end
 
-local function updateTitles(tradeSection)
+local function processTradeSection(tradeSection)
 	if not enabled or not tradeSection then return end
 	local yourOffer = tradeSection:FindFirstChild("YourOffer") or tradeSection:FindFirstChild("YourOffer", true)
 	local theirOffer = tradeSection:FindFirstChild("TheirOffer") or tradeSection:FindFirstChild("TheirOffer", true)
@@ -1636,6 +1625,7 @@ local function resetTitlesIfTradeClosed()
 	local phone = pg and pg:FindFirstChild("TradeGUI_Phone")
 
 	if not isTradeActive(desktop) and not isPhoneTradeActive(phone) then
+		local hadTitles = titleState.yourTitle ~= nil or titleState.theirTitle ~= nil
 		if titleState.yourTitle and titleState.yourTitle:IsA("TextLabel") then
 			local base = titleState.yourBase or stripBracketSuffix(titleState.yourTitle.Text)
 			if base == "" then base = "YOUR OFFER" end
@@ -1650,20 +1640,13 @@ local function resetTitlesIfTradeClosed()
 		titleState.yourTitle = nil
 		titleState.theirBase = nil
 		titleState.theirTitle = nil
-		clearValueLabels()
-		recordTradeSnapshot(false, 0, 0, 0, 0, 0, "WAITING", false, nil, {}, {}, 0, 0)
+		if hadTitles then
+			clearValueLabels()
+		end
+		if lastTradeState.active then
+			recordTradeSnapshot(false, 0, 0, 0, 0, 0, "WAITING", false, nil, {}, {}, 0, 0)
+		end
 	end
-end
-
-local function processTradeSection(sectionRoot)
-	if not sectionRoot then return end
-	local yourOffer = sectionRoot:FindFirstChild("YourOffer") or sectionRoot:FindFirstChild("YourOffer", true)
-	local theirOffer = sectionRoot:FindFirstChild("TheirOffer") or sectionRoot:FindFirstChild("TheirOffer", true)
-	local _, _, _, yourItems = inspectOffer(yourOffer)
-	local _, _, _, theirItems = inspectOffer(theirOffer)
-	if yourOffer then processContainerDescendants(yourOffer, true, buildOfferGroupCounts(yourItems)) end
-	if theirOffer then processContainerDescendants(theirOffer, true, buildOfferGroupCounts(theirItems)) end
-	updateTitles(sectionRoot)
 end
 
 local function scanGuiFrames(pg)
@@ -1816,9 +1799,11 @@ end
 local MM2Values = {}
 
 function MM2Values.SetEnabled(selfOrState, maybeState)
-	local state = (maybeState ~= nil) and maybeState or selfOrState
-	if selfOrState == MM2Values and maybeState == nil then
-		state = nil
+	local state
+	if selfOrState == MM2Values then
+		state = maybeState
+	else
+		state = selfOrState
 	end
 	return setEnabled(state)
 end
@@ -1864,8 +1849,8 @@ function MM2Values.WaitForValues(selfOrTimeout, maybeTimeout)
 	else
 		timeout = selfOrTimeout or 10
 	end
-	local deadline = tick() + timeout
-	while tick() < deadline do
+	local deadline = now() + timeout
+	while now() < deadline do
 		if valueSource:find("^live") then return true end
 		task.wait(0.1)
 	end
@@ -1898,36 +1883,36 @@ end
 
 function MM2Values.GetItemValue(selfOrName, maybeName)
 	local name = (selfOrName == MM2Values) and maybeName or selfOrName
-	if not name or tostring(name) == "" then
+	if type(name) ~= "string" or name == "" then
 		return nil, 0
 	end
-	local disp, val, stability, tier, rarity, resolvedName, demand = lookupDisplayAndNumericValue(tostring(name), nil)
+	local disp, val, stability, tier, rarity, resolvedName, demand = lookupDisplayAndNumericValue(name, nil)
 	return disp, val or 0, {
-		name = resolvedName or tostring(name),
+		name = resolvedName or name,
 		displayValue = disp or "N/A",
 		numericValue = val or 0,
 		rarity = rarity,
 		stability = stability,
 		demand = demand,
-		tier = tier
+		tier = tier,
 	}
 end
 
 function MM2Values.GetItemInfo(selfOrName, maybeName)
 	local name = (selfOrName == MM2Values) and maybeName or selfOrName
-	if not name or tostring(name) == "" then
+	if type(name) ~= "string" or name == "" then
 		return nil
 	end
-	local disp, val, stability, tier, rarity, resolvedName, demand = lookupDisplayAndNumericValue(tostring(name), nil)
+	local disp, val, stability, tier, rarity, resolvedName, demand = lookupDisplayAndNumericValue(name, nil)
 	if not disp then return nil end
 	return {
-		name = resolvedName or tostring(name),
+		name = resolvedName or name,
 		displayValue = disp,
 		numericValue = val or 0,
 		rarity = rarity,
 		stability = stability,
 		demand = demand,
-		tier = tier
+		tier = tier,
 	}
 end
 
@@ -1951,7 +1936,7 @@ function MM2Values.GetTradeSummary(self)
 			yourCount = 0,
 			theirCount = 0,
 			yourItems = {},
-			theirItems = {}
+			theirItems = {},
 		}
 	end
 	local yourOffer = section:FindFirstChild("YourOffer") or section:FindFirstChild("YourOffer", true)
@@ -1979,7 +1964,7 @@ function MM2Values.GetTradeSummary(self)
 		yourCount = yourCount,
 		theirCount = theirCount,
 		yourItems = yourItems,
-		theirItems = theirItems
+		theirItems = theirItems,
 	}
 end
 
@@ -1995,77 +1980,4 @@ function MM2Values.GetGainValue(self)
 	return MM2Values.GetTradeSummary().gainValue
 end
 
-function MM2Values.GetOtherPlayer(self)
-	return MM2Values.GetTradeSummary().otherPlayer
-end
-
-function MM2Values.EvaluateTrade(selfOrOpts, maybeOpts)
-	local opts = (selfOrOpts == MM2Values) and maybeOpts or selfOrOpts
-	opts = (type(opts) == "table") and opts or {}
-	local summary = MM2Values.GetTradeSummary()
-	if not summary.active or summary.verdict == "WAITING" then
-		return false, "WAITING", summary
-	end
-
-	local minDiff = tonumber(opts.minDiff)
-	local minGain = tonumber(opts.minGain)
-	local minRatio = tonumber(opts.minRatio)
-	local allowFair = (opts.allowFair ~= false)
-	local requireHighTier = (opts.requireHighTier == true)
-
-	if requireHighTier and not summary.isHighTier then
-		return false, summary.verdict, summary
-	end
-	if minDiff and summary.diff < minDiff then
-		return false, summary.verdict, summary
-	end
-	if minGain and summary.gainValue < minGain then
-		return false, summary.verdict, summary
-	end
-	if minRatio and summary.ratio < minRatio then
-		return false, summary.verdict, summary
-	end
-
-	if summary.verdict == "WIN" then
-		return true, "WIN", summary
-	end
-	if summary.verdict == "FAIR" and allowFair then
-		return true, "FAIR", summary
-	end
-	return false, summary.verdict, summary
-end
-
-function MM2Values.OnTradeUpdate(selfOrCb, maybeCb)
-	local cb = (selfOrCb == MM2Values) and maybeCb or selfOrCb
-	if type(cb) ~= "function" then return function() end end
-	tradeListeners[#tradeListeners + 1] = cb
-	return function()
-		for i = #tradeListeners, 1, -1 do
-			if tradeListeners[i] == cb then
-				table.remove(tradeListeners, i)
-				break
-			end
-		end
-	end
-end
-
 _G.MM2Values = MM2Values
-_G.SetMM2ValuesEnabled = setEnabled
-_G.ToggleMM2Values = toggleEnabled
-_G.IsMM2ValuesEnabled = isEnabled
-_G.RefreshMM2Values = function() return MM2Values.Reload(MM2Values) end
-_G.MM2ValuesReady = function() return valueSource:find("^live") ~= nil end
-
-if type(getgenv) == "function" then
-	local g = getgenv()
-	if type(g) == "table" then
-		g.MM2Values = MM2Values
-		g.SetMM2ValuesEnabled = setEnabled
-		g.ToggleMM2Values = toggleEnabled
-		g.IsMM2ValuesEnabled = isEnabled
-		g.RefreshMM2Values = function() return MM2Values.Reload(MM2Values) end
-		g.MM2ValuesReady = function() return valueSource:find("^live") ~= nil end
-	end
-end
-
-return MM2Values
